@@ -14,6 +14,11 @@
        other.json  — аптеки и промтовары
        places.json — ориентиры для блока «Jak trafić» (только с названием) и автоматы приёма тары (vending=bottle_return)
        meta.json   — время выгрузки и число объектов
+
+ php build.php addresses addr.geojsonseq out/
+     После features: точкам из food.json и other.json без номера дома дописывает адрес (addr:*) здания, внутри которого
+     они стоят, а если такого нет — ближайшей адресной точки не дальше 30 м. В польском OSM магазин часто — точка
+     без адреса внутри здания с адресом (12.12.2026 без улицы было 48 % точек карты).
 */
 
 if ($argc < 4) {
@@ -38,7 +43,7 @@ if ($mode === 'border') {
     exit(1);
 }
 
-if ($mode !== 'features') {
+if (! in_array($mode, ['features', 'addresses'], true)) {
     fwrite(STDERR, "Unknown mode {$mode}\n");
     exit(1);
 }
@@ -91,6 +96,187 @@ function geometry_center($g)
     }
 
     return null;
+}
+
+// Расстояние в метрах между двумя точками (на масштабе десятков метров плоское приближение точное)
+function meters($lat1, $lng1, $lat2, $lng2)
+{
+    $x = ($lng2 - $lng1) * cos(deg2rad(($lat1 + $lat2) / 2));
+    $y = $lat2 - $lat1;
+
+    return sqrt($x * $x + $y * $y) * 111320;
+}
+
+// Точка внутри контура [[lng, lat], ...] (чётность пересечений луча)
+function in_ring($lng, $lat, $ring)
+{
+    $in = false;
+    $n = count($ring);
+    for ($i = 0, $j = $n - 1; $i < $n; $j = $i++) {
+        $yi = $ring[$i][1];
+        $yj = $ring[$j][1];
+        if (($yi > $lat) !== ($yj > $lat) and $lng < ($ring[$j][0] - $ring[$i][0]) * ($lat - $yi) / ($yj - $yi) + $ring[$i][0]) {
+            $in = ! $in;
+        }
+    }
+
+    return $in;
+}
+
+// Точка внутри многоугольника [внешний контур, дыры...]: во дворе-колодце квартала адрес здания не подходит
+function in_polygon($lng, $lat, $poly)
+{
+    if (! in_ring($lng, $lat, $poly[0])) {
+        return false;
+    }
+    for ($k = 1; $k < count($poly); $k++) {
+        if (in_ring($lng, $lat, $poly[$k])) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+if ($mode === 'addresses') {
+    $dir = rtrim($output, '/');
+    $cell = 0.002;     // ячейка сетки: ~220 м по широте, ~135 м по долготе
+    $maxDist = 30;     // адресная точка дальше 30 м — уже чужой дом
+    $addrKeys = ['addr:street', 'addr:place', 'addr:housenumber', 'addr:city', 'addr:postcode'];
+
+    // Точки без номера дома — в сетку
+    $data = [];
+    $grid = [];
+    $need = 0;
+    foreach (['food', 'other'] as $set) {
+        $data[$set] = json_decode(file_get_contents("{$dir}/{$set}.json"), true);
+        foreach ($data[$set]['elements'] as $i => $el) {
+            if (isset($el['tags']['addr:housenumber'])) {
+                continue;
+            }
+            $grid[(int) floor($el['lon'] / $cell).':'.(int) floor($el['lat'] / $cell)][] = [$set, $i, $el['lat'], $el['lon']];
+            $need++;
+        }
+    }
+
+    // Лучший адрес для каждой точки: [ранг (0 — здание вокруг, 1 — адресная точка рядом), площадь здания или расстояние, теги]
+    $best = [];
+    $offer = function ($key, $rank, $score, $addr) use (&$best) {
+        if (! isset($best[$key]) or $rank < $best[$key][0] or ($rank === $best[$key][0] and $score < $best[$key][1])) {
+            $best[$key] = [$rank, $score, $addr];
+        }
+    };
+
+    $lines = 0;
+    $fh = fopen($input, 'r');
+    while (($line = fgets($fh)) !== false) {
+        $line = trim($line, "\x1e \t\r\n");
+        if ($line === '') {
+            continue;
+        }
+        $lines++;
+        $f = json_decode($line, true);
+        $t = isset($f['properties']) ? $f['properties'] : [];
+        if (empty($t['addr:housenumber']) or (empty($t['addr:street']) and empty($t['addr:place']))) {
+            continue;
+        }
+        $addr = [];
+        foreach ($addrKeys as $k) {
+            if (isset($t[$k]) and trim((string) $t[$k]) !== '') {
+                $addr[$k] = trim((string) $t[$k]);
+            }
+        }
+
+        $g = isset($f['geometry']) ? $f['geometry'] : [];
+        $type = isset($g['type']) ? $g['type'] : '';
+
+        if ($type === 'Point') {
+            [$lng, $lat] = $g['coordinates'];
+            $cx = (int) floor($lng / $cell);
+            $cy = (int) floor($lat / $cell);
+            for ($x = $cx - 1; $x <= $cx + 1; $x++) {
+                for ($y = $cy - 1; $y <= $cy + 1; $y++) {
+                    foreach (isset($grid["{$x}:{$y}"]) ? $grid["{$x}:{$y}"] : [] as $p) {
+                        $d = meters($lat, $lng, $p[2], $p[3]);
+                        if ($d <= $maxDist) {
+                            $offer($p[0].':'.$p[1], 1, $d, $addr);
+                        }
+                    }
+                }
+            }
+        } elseif ($type === 'Polygon' or $type === 'MultiPolygon') {
+            $polys = $type === 'Polygon' ? [$g['coordinates']] : $g['coordinates'];
+            $minLat = $minLng = 999;
+            $maxLat = $maxLng = -999;
+            foreach ($polys as $poly) {
+                foreach ($poly[0] as $c) {
+                    $minLng = min($minLng, $c[0]);
+                    $maxLng = max($maxLng, $c[0]);
+                    $minLat = min($minLat, $c[1]);
+                    $maxLat = max($maxLat, $c[1]);
+                }
+            }
+            // Больше ~1 км — не здание (территория завода, кампус): её адрес магазину внутри не подходит
+            if ($maxLat - $minLat > 0.01 or $maxLng - $minLng > 0.015) {
+                continue;
+            }
+            $area = ($maxLat - $minLat) * ($maxLng - $minLng);
+            for ($x = (int) floor($minLng / $cell); $x <= (int) floor($maxLng / $cell); $x++) {
+                for ($y = (int) floor($minLat / $cell); $y <= (int) floor($maxLat / $cell); $y++) {
+                    foreach (isset($grid["{$x}:{$y}"]) ? $grid["{$x}:{$y}"] : [] as $p) {
+                        if ($p[2] < $minLat or $p[2] > $maxLat or $p[3] < $minLng or $p[3] > $maxLng) {
+                            continue;
+                        }
+                        foreach ($polys as $poly) {
+                            if (in_polygon($p[3], $p[2], $poly)) {
+                                $offer($p[0].':'.$p[1], 0, $area, $addr);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fclose($fh);
+
+    // Дописываем только недостающие теги; если своя улица, место или город точки расходятся с адресом — адрес не тот
+    $filled = ['building' => 0, 'nearby' => 0];
+    foreach ($best as $key => $b) {
+        [$set, $i] = explode(':', $key);
+        $tags = $data[$set]['elements'][(int) $i]['tags'];
+        $a = $b[2];
+        $conflict = false;
+        foreach (['addr:street', 'addr:place', 'addr:city'] as $k) {
+            if (isset($tags[$k]) and isset($a[$k]) and mb_strtolower($tags[$k]) !== mb_strtolower($a[$k])) {
+                $conflict = true;
+            }
+        }
+        // Своя улица есть, а у адреса улицы нет (адрес по месту) — номер дома от другой системы адресов
+        if (isset($tags['addr:street']) and ! isset($a['addr:street'])) {
+            $conflict = true;
+        }
+        if ($conflict) {
+            continue;
+        }
+        foreach ($a as $k => $v) {
+            if (! isset($tags[$k])) {
+                $tags[$k] = $v;
+            }
+        }
+        $data[$set]['elements'][(int) $i]['tags'] = $tags;
+        $filled[$b[0] ? 'nearby' : 'building']++;
+    }
+
+    foreach ($data as $set => $d) {
+        file_put_contents("{$dir}/{$set}.json", json_encode($d, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+    }
+    $meta = json_decode(file_get_contents("{$dir}/meta.json"), true);
+    $meta['addresses'] = ['without_number' => $need, 'from_building' => $filled['building'], 'from_nearby' => $filled['nearby']];
+    file_put_contents("{$dir}/meta.json", json_encode($meta, JSON_UNESCAPED_SLASHES));
+
+    echo "Read {$lines} address features; {$need} points without a house number: {$filled['building']} got the building address, {$filled['nearby']} a nearby address\n";
+    exit(0);
 }
 
 $out = ['food' => [], 'other' => [], 'places' => []];

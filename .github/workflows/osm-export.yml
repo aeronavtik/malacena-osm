@@ -97,6 +97,14 @@ jobs:
           php build.php features filtered.geojsonseq out
           touch out/.nojekyll
 
+      - name: Add building addresses to shops without a house number
+        if: steps.download.outputs.skip != 'true'
+        run: |
+          # В польском OSM магазин часто — точка без адреса внутри здания с адресом: берём адрес здания или адресной точки до 30 м
+          osmium tags-filter pl.osm.pbf nwr/addr:housenumber -o addr.osm.pbf --overwrite
+          osmium export addr.osm.pbf -c addr-export.json -f geojsonseq --geometry-types=point,polygon -x print_record_separator=false -o addr.geojsonseq --overwrite
+          php build.php addresses addr.geojsonseq out
+
       - uses: actions/configure-pages@v6
         if: steps.download.outputs.skip != 'true'
       - uses: actions/upload-pages-artifact@v5
