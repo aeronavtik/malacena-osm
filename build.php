@@ -1,0 +1,186 @@
+<?php
+
+/*
+ Постобработка выгрузки OpenStreetMap для карты магазинов malacena.pl (запускается в GitHub Actions).
+ Копия build.php из aeronavtik/maza-kaina-osm с польскими границей, тегами и сетями.
+
+ php build.php border border.geojson border-lt.geojson
+     Из полигонов, выгруженных osmium, оставляет границу Польши (ISO3166-1=PL) одним объектом — для osmium extract.
+
+ php build.php features filtered.geojsonseq out/
+     Делит объекты на группы и пишет файлы в том же виде, что ответ Overpass API
+     ({"osm3s":{...},"elements":[{type,id,lat,lon,tags}]}), чтобы плагин разбирал их тем же кодом:
+       food.json   — продуктовые магазины и торговые центры
+       other.json  — аптеки и промтовары
+       places.json — ориентиры для блока «Jak trafić» (только с названием) и автоматы приёма тары (vending=bottle_return)
+       meta.json   — время выгрузки и число объектов
+*/
+
+if ($argc < 4) {
+    fwrite(STDERR, "Usage: php build.php border|features <input> <output>\n");
+    exit(1);
+}
+
+[, $mode, $input, $output] = $argv;
+
+if ($mode === 'border') {
+    $data = json_decode(file_get_contents($input), true);
+    foreach (isset($data['features']) ? $data['features'] : [] as $f) {
+        $p = isset($f['properties']) ? $f['properties'] : [];
+        $type = isset($f['geometry']['type']) ? $f['geometry']['type'] : '';
+        if ((isset($p['ISO3166-1']) and $p['ISO3166-1'] === 'PL') and in_array($type, ['Polygon', 'MultiPolygon'], true)) {
+            file_put_contents($output, json_encode(['type' => 'Feature', 'properties' => new stdClass, 'geometry' => $f['geometry']]));
+            echo "Border of Poland: {$type}\n";
+            exit(0);
+        }
+    }
+    fwrite(STDERR, "Border of Poland not found\n");
+    exit(1);
+}
+
+if ($mode !== 'features') {
+    fwrite(STDERR, "Unknown mode {$mode}\n");
+    exit(1);
+}
+
+// Теги, которые нужны плагину; остальные отбрасываются, чтобы файлы были меньше
+$keep = ['name', 'name:pl', 'brand', 'brand:wikidata', 'shop', 'amenity', 'railway', 'tourism', 'vending', 'operator', 'addr:street', 'addr:housenumber', 'addr:city', 'addr:place', 'addr:postcode', 'opening_hours', 'phone', 'contact:phone', 'website', 'contact:website'];
+
+$food = ['supermarket', 'convenience', 'wholesale', 'general', 'department_store', 'mall'];
+$goods = ['doityourself', 'hardware', 'furniture', 'variety_store', 'chemist', 'cosmetics', 'perfumery', 'houseware', 'garden_centre', 'interior_decoration', 'household_linen', 'bed', 'electronics', 'pet', 'agrarian', 'appliance', 'computer', 'mobile_phone', 'beauty', 'drugstore', 'trade'];
+$places = ['bus_station', 'townhall', 'marketplace', 'hospital', 'post_office', 'place_of_worship'];
+
+// Средняя точка набора координат [lng, lat]
+function center_of($coords)
+{
+    $n = count($coords);
+    if (! $n) {
+        return null;
+    }
+    // У замкнутого контура последняя точка повторяет первую
+    if ($n > 1 and $coords[0] == $coords[$n - 1]) {
+        array_pop($coords);
+        $n--;
+    }
+    $lng = 0;
+    $lat = 0;
+    foreach ($coords as $c) {
+        $lng += $c[0];
+        $lat += $c[1];
+    }
+
+    return [$lat / $n, $lng / $n];
+}
+
+function geometry_center($g)
+{
+    switch (isset($g['type']) ? $g['type'] : '') {
+        case 'Point': return [$g['coordinates'][1], $g['coordinates'][0]];
+        case 'LineString': return center_of($g['coordinates']);
+        case 'Polygon': return center_of($g['coordinates'][0]);
+        case 'MultiPolygon':
+            // Внешний контур самой большой части
+            $best = [];
+            foreach ($g['coordinates'] as $poly) {
+                if (count($poly[0]) > count($best)) {
+                    $best = $poly[0];
+                }
+            }
+
+            return center_of($best);
+    }
+
+    return null;
+}
+
+$out = ['food' => [], 'other' => [], 'places' => []];
+$seen = [];
+$lines = 0;
+
+$fh = fopen($input, 'r');
+while (($line = fgets($fh)) !== false) {
+    $line = trim($line, "\x1e \t\r\n");
+    if ($line === '') {
+        continue;
+    }
+    $lines++;
+
+    $f = json_decode($line, true);
+    if (! is_array($f) or empty($f['id'])) {
+        continue;
+    }
+
+    $t = isset($f['properties']) ? $f['properties'] : [];
+    $shop = isset($t['shop']) ? $t['shop'] : '';
+    $amenity = isset($t['amenity']) ? $t['amenity'] : '';
+    $named = isset($t['name']) && trim($t['name']) !== '';
+
+    // Узлы-входы и прочие объекты, попавшие в выгрузку как части зданий, отбрасываются: группа определяется по тегам
+    if (in_array($shop, $food, true)) {
+        $set = 'food';
+    } elseif ($amenity === 'pharmacy' or in_array($shop, $goods, true)) {
+        $set = 'other';
+    }
+    // Одежда, игрушки, подарки и дисконт — только сетям карты (Pepco, KiK, TEDi, Action, Dealz, Smyk; список — app/Stores/Import/Seed.php)
+    elseif (in_array($shop, ['clothes', 'shoes', 'toys', 'gift', 'discount'], true) and preg_match('/\b(pepco|kik|tedi|action|dealz|smyk)\b/iu', trim((isset($t['brand']) ? $t['brand'] : '').' '.(isset($t['name']) ? $t['name'] : '')))) {
+        $set = 'other';
+    }
+    // Автоматы приёма тары (taromatai): без названия, к ним плагин привязывает ближайший магазин
+    elseif (isset($t['vending']) and strpos($t['vending'], 'bottle_return') !== false) {
+        $set = 'places';
+    } elseif ($named and (isset($t['railway']) and in_array($t['railway'], ['station', 'halt'], true) or in_array($amenity, $places, true) or (isset($t['tourism']) and $t['tourism'] === 'museum'))) {
+        $set = 'places';
+    } else {
+        continue;
+    }
+
+    // id osmium: n123 / w123 / r123 (у мультиполигонов — тоже r)
+    $id = (string) $f['id'];
+    $types = ['n' => 'node', 'w' => 'way', 'r' => 'relation', 'a' => 'way'];
+    $prefix = $id[0];
+    if (! isset($types[$prefix]) or ! ctype_digit(substr($id, 1))) {
+        continue;
+    }
+    if (isset($seen[$set][$id])) {
+        continue;
+    }
+    $seen[$set][$id] = true;
+
+    $c = geometry_center(isset($f['geometry']) ? $f['geometry'] : []);
+    if (! $c) {
+        continue;
+    }
+
+    $tags = [];
+    foreach ($keep as $k) {
+        if (isset($t[$k]) and $t[$k] !== '') {
+            $tags[$k] = (string) $t[$k];
+        }
+    }
+
+    $out[$set][] = ['type' => $types[$prefix], 'id' => (int) substr($id, 1), 'lat' => round($c[0], 7), 'lon' => round($c[1], 7), 'tags' => $tags];
+}
+fclose($fh);
+
+$stamp = getenv('OSM_TIMESTAMP') ? trim(getenv('OSM_TIMESTAMP')) : '';
+$generated = gmdate('Y-m-d\TH:i:s\Z');
+$counts = [];
+
+foreach ($out as $set => $elements) {
+    $counts[$set] = count($elements);
+    file_put_contents(rtrim($output, '/')."/{$set}.json", json_encode([
+        'generator' => 'MalaCena OSM export',
+        'osm3s' => ['timestamp_osm_base' => $stamp, 'copyright' => 'The data included in this document is from www.openstreetmap.org. The data is made available under ODbL.'],
+        'elements' => $elements,
+    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+}
+
+file_put_contents(rtrim($output, '/').'/meta.json', json_encode(['generated' => $generated, 'osm_timestamp' => $stamp, 'counts' => $counts, 'license' => '© OpenStreetMap contributors, ODbL'], JSON_UNESCAPED_SLASHES));
+
+echo "Read {$lines} features: food {$counts['food']}, other {$counts['other']}, places {$counts['places']}\n";
+
+// Выгрузка подозрительно мала — не публиковать (плагин продолжит пользоваться предыдущей)
+if ($counts['food'] < 20000 or $counts['other'] < 5000) {
+    fwrite(STDERR, "Too few objects, export rejected\n");
+    exit(1);
+}
