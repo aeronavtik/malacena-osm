@@ -12,7 +12,7 @@ Overpass раз в неделю по 16 прямоугольникам, а он�
 
 Каждую ночь (00:45 UTC) GitHub Actions:
 
-1. скачивает свежую выгрузку Польши с [Geofabrik](https://download.geofabrik.de/europe/poland.html) (~2 ГБ, несколько минут);
+1. скачивает свежую выгрузку Польши с [OpenStreetMap France](https://download.openstreetmap.fr/extracts/europe/) (~2,4 ГБ, несколько минут), запасной источник — [Geofabrik](https://download.geofabrik.de/europe/poland.html);
 2. вырезает Польшу по границе и оставляет нужные объекты утилитой [osmium](https://osmcode.org/osmium-tool/);
 3. `build.php` пишет файлы в формате ответа Overpass API (`food.json`, `other.json`, `places.json`, `meta.json`);
 4. публикует их на GitHub Pages.

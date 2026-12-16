@@ -6,9 +6,13 @@ name: OSM export
 
 on:
   schedule:
-    # 00:45 UTC = 01:45 / 02:45 по Варшаве: свежая выгрузка Geofabrik к этому времени готова
+    # 00:45 UTC = 01:45 / 02:45 по Варшаве: свежие выгрузки к этому времени готовы
     - cron: '45 0 * * *'
   workflow_dispatch:
+  # правка выгрузки сразу проверяет себя запуском
+  push:
+    branches: [main]
+    paths: ['.github/workflows/osm-export.yml', 'build.php', 'addr-export.json']
 
 permissions:
   contents: write
@@ -22,7 +26,7 @@ concurrency:
 jobs:
   export:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 180
     environment:
       name: github-pages
       url: ${{ steps.deploy3.outputs.page_url || steps.deploy2.outputs.page_url || steps.deploy1.outputs.page_url }}
@@ -34,44 +38,58 @@ jobs:
       - name: Install osmium
         run: sudo apt-get update -qq && sudo apt-get install -y -qq osmium-tool
 
-      - name: Download Poland extract (Geofabrik)
+      - name: Download Poland extract
         id: download
         run: |
-          # «latest» у Geofabrik иногда ведёт на ещё не выложенный файл (23.11.2026: lithuania-261122 → 404),
-          # тогда берём последний доступный файл с датой из списка папки
-          base=https://download.geofabrik.de/europe/poland
-          # get адрес повторы: причина неудачи видна в аннотациях запуска
+          # Файл — больше 2 ГБ. Geofabrik с 13.12.2026 то не отвечает, то отдаёт меньше 1 МБ/с, и раньше каждая попытка начиналась
+          # с нуля: 14–16.12 запуски упёрлись в лимит 90 минут. Теперь первым идёт зеркало OpenStreetMap France, Geofabrik —
+          # запасной; обрыв продолжается с того же места, целость проверяется по md5. Причина неудачи видна в аннотациях запуска.
+          # get <адрес файла> <адрес md5> <минут на всё>
           get() {
-            local code=0
-            curl -sSfL --retry "$2" --retry-delay 60 --retry-all-errors --connect-timeout 30 --max-time 1200 --speed-limit 100000 --speed-time 60 -o poland.osm.pbf "$1" || code=$?
-            if [ "$code" -ne 0 ]; then echo "::warning::$1: curl $code"; fi
-            return "$code"
+            local end=$(( SECONDS + $3 * 60 )) code try md5
+            rm -f poland.osm.pbf
+            for try in 1 2 3 4 5 6 7 8; do
+              [ "$SECONDS" -lt "$end" ] || break
+              code=0
+              curl -sSfL -C - --connect-timeout 30 --max-time $(( end - SECONDS )) --speed-limit 200000 --speed-time 60 -o poland.osm.pbf "$1" || code=$?
+              if [ "$code" -eq 0 ]; then
+                md5=$(curl -sSfL --retry 3 --retry-delay 10 --max-time 60 "$2" | cut -c1-32) || true
+                if [ -n "$md5" ] && [ "$(md5sum < poland.osm.pbf | cut -c1-32)" = "$md5" ]; then
+                  echo "$1: $(stat -c %s poland.osm.pbf) байт, md5 совпал"; return 0
+                fi
+                echo "::warning::$1: md5 не совпал (файл сменился во время скачивания?)"; return 1
+              fi
+              echo "::warning::$1: попытка $try, curl $code, скачано $(stat -c %s poland.osm.pbf 2>/dev/null || echo 0) байт"
+              sleep 30
+            done
+            return 1
           }
-          if get "$base/poland-latest.osm.pbf" 4; then exit 0; fi
-          files=$(curl -sSfL --retry 3 --retry-delay 30 --retry-all-errors --connect-timeout 30 --max-time 60 "$base/" | grep -oE 'poland-[0-9]{6}\.osm\.pbf' | sort -ru | sed -n '1,2p') || true
-          if [ -z "$files" ]; then echo "::warning::список файлов $base/ не загрузился"; fi
-          for f in $files; do
-            echo "::warning::poland-latest недоступен, пробую $f"
-            if get "$base/$f" 1; then exit 0; fi
+          fr=https://download.openstreetmap.fr/extracts/europe
+          if get "$fr/poland.osm.pbf" "$fr/poland.osm.pbf.md5" 40; then
+            # время данных — из state зеркала: в заголовке файла его может не быть
+            echo "stamp=$(curl -sSfL --retry 3 --max-time 30 "$fr/poland.state.txt" | sed -n 's/^timestamp=//p' | tr -d '\\')" >> "$GITHUB_OUTPUT" || true
+            exit 0
+          fi
+          # «latest» у Geofabrik — перенаправление на файл с датой; иногда файл ещё не выложен (23.11.2026: lithuania-261122 → 404),
+          # тогда берётся предыдущий из списка папки
+          base=https://download.geofabrik.de/europe/poland
+          for f in $(curl -sSfL --retry 5 --retry-delay 60 --retry-all-errors --connect-timeout 30 --max-time 60 "$base/" | grep -oE 'poland-[0-9]{6}\.osm\.pbf' | sort -ru | sed -n '1,2p'); do
+            if get "$base/$f" "$base/$f.md5" 45; then exit 0; fi
           done
-          # Geofabrik не отвечает (curl 7 — нет соединения ~6 минут: Эстония 28.11 и 06.12, Литва 02.12.2026): второй заход через
-          # 15 минут, потом — пропуск дня, если опубликованная выгрузка свежая: сайт берёт вчерашнюю, письмо о сбое не нужно
-          echo "::warning::Geofabrik не отвечает, второй заход через 15 минут"
-          sleep 900
-          if get "$base/poland-latest.osm.pbf" 2; then exit 0; fi
+          # Оба источника недоступны — пропуск дня, если опубликованная выгрузка свежая: сайт берёт вчерашнюю, письмо о сбое не нужно
           generated=$(curl -sSfL --retry 3 --max-time 30 "https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/meta.json" | grep -oE '"generated":"[^"]+"' | cut -d'"' -f4) || true
           if [ -n "$generated" ] && [ $(( $(date +%s) - $(date -d "$generated" +%s) )) -lt 259200 ]; then
-            echo "::warning::Geofabrik недоступен: выгрузка за сегодня пропущена, на сайте остаётся выгрузка от $generated"
+            echo "::warning::Источники недоступны: выгрузка за сегодня пропущена, на сайте остаётся выгрузка от $generated"
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          echo "::error::Geofabrik недоступен, а опубликованной выгрузке больше трёх суток (${generated:-meta.json не прочитан})"
+          echo "::error::Источники недоступны, а опубликованной выгрузке больше трёх суток (${generated:-meta.json не прочитан})"
           exit 1
 
       - name: Cut Poland by its official border
         if: steps.download.outputs.skip != 'true'
         run: |
-          # Выгрузка Geofabrik захватывает полосу соседних стран: режем по границе Польши из самих данных
+          # Выгрузка захватывает полосу соседних стран: режем по границе Польши из самих данных
           osmium tags-filter poland.osm.pbf r/ISO3166-1=PL -o border.osm.pbf --overwrite
           osmium export border.osm.pbf --geometry-types=polygon -f geojson -o border.geojson --overwrite
           php build.php border border.geojson border-pl.geojson
@@ -93,6 +111,7 @@ jobs:
         if: steps.download.outputs.skip != 'true'
         run: |
           export OSM_TIMESTAMP="$(osmium fileinfo -g header.option.osmosis_replication_timestamp poland.osm.pbf || true)"
+          OSM_TIMESTAMP="${OSM_TIMESTAMP:-${{ steps.download.outputs.stamp }}}"
           mkdir -p out
           php build.php features filtered.geojsonseq out
           touch out/.nojekyll
