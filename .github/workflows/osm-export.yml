@@ -1,4 +1,4 @@
-# Ежедневная выгрузка магазинов, аптек, торговых центров и ориентиров Польши из OpenStreetMap
+# Еженедельная выгрузка магазинов, аптек, торговых центров и ориентиров Польши из OpenStreetMap
 # для карты магазинов malacena.pl (копия workflow aeronavtik/maza-kaina-osm с польскими данными). Результат публикуется на GitHub Pages:
 #   https://<пользователь>.github.io/<репозиторий>/meta.json, food.json, other.json, places.json
 
@@ -6,8 +6,11 @@ name: OSM export
 
 on:
   schedule:
-    # 00:45 UTC = 01:45 / 02:45 по Варшаве: свежие выгрузки к этому времени готовы
-    - cron: '45 0 * * *'
+    # Раз в неделю (решение владельца 16.12.2026: магазины меняются редко). Расписание GitHub опаздывает, бывает на 10–12 часов:
+    # сайт проверяет выгрузку каждую ночь и загружает её, когда она новая.
+    # Вторник — запасной запуск: если субботняя выгрузка вышла, он сразу заканчивается
+    - cron: '20 17 * * 6'
+    - cron: '20 17 * * 2'
   workflow_dispatch:
   # правка выгрузки сразу проверяет себя запуском
   push:
@@ -41,6 +44,13 @@ jobs:
       - name: Download Poland extract
         id: download
         run: |
+          # Запасной запуск по расписанию не нужен, если выгрузке меньше пяти дней (432000 с)
+          generated=$(curl -sSfL --retry 3 --max-time 30 "https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/meta.json" | grep -oE '"generated":"[^"]+"' | cut -d'"' -f4) || true
+          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ -n "$generated" ] && [ $(( $(date +%s) - $(date -d "$generated" +%s) )) -lt 432000 ]; then
+            echo "Выгрузка от $generated свежая, новая не нужна"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           # Файл — больше 2 ГБ. Geofabrik с 13.12.2026 то не отвечает, то отдаёт меньше 1 МБ/с, и раньше каждая попытка начиналась
           # с нуля: 14–16.12 запуски упёрлись в лимит 90 минут. Теперь первым идёт зеркало OpenStreetMap France, Geofabrik —
           # запасной; обрыв продолжается с того же места, целость проверяется по md5. Причина неудачи видна в аннотациях запуска.
@@ -76,14 +86,13 @@ jobs:
           for f in $(curl -sSfL --retry 5 --retry-delay 60 --retry-all-errors --connect-timeout 30 --max-time 60 "$base/" | grep -oE 'poland-[0-9]{6}\.osm\.pbf' | sort -ru | sed -n '1,2p'); do
             if get "$base/$f" "$base/$f.md5" 45; then exit 0; fi
           done
-          # Оба источника недоступны — пропуск дня, если опубликованная выгрузка свежая: сайт берёт вчерашнюю, письмо о сбое не нужно
-          generated=$(curl -sSfL --retry 3 --max-time 30 "https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/meta.json" | grep -oE '"generated":"[^"]+"' | cut -d'"' -f4) || true
-          if [ -n "$generated" ] && [ $(( $(date +%s) - $(date -d "$generated" +%s) )) -lt 259200 ]; then
-            echo "::warning::Источники недоступны: выгрузка за сегодня пропущена, на сайте остаётся выгрузка от $generated"
+          # Оба источника недоступны — пропуск, если опубликованной выгрузке меньше девяти дней: сайт берёт её, письмо о сбое не нужно
+          if [ -n "$generated" ] && [ $(( $(date +%s) - $(date -d "$generated" +%s) )) -lt 777600 ]; then
+            echo "::warning::Источники недоступны: выгрузка пропущена, на сайте остаётся выгрузка от $generated"
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          echo "::error::Источники недоступны, а опубликованной выгрузке больше трёх суток (${generated:-meta.json не прочитан})"
+          echo "::error::Источники недоступны, а опубликованной выгрузке больше девяти дней (${generated:-meta.json не прочитан})"
           exit 1
 
       - name: Cut Poland by its official border
